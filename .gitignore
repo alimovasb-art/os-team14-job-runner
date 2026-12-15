@@ -1,0 +1,16 @@
+# created at run time
+jobs.log
+out/
+
+# build results
+server
+worker
+client
+*.o
+
+# test output
+tests/*.out
+tests/id.*
+
+# personal editor settings
+.vscode/
