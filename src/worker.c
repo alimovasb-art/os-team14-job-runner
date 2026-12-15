@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -58,6 +59,8 @@ struct job {
 static struct job job_table[MAX_JOBS];
 static int job_capacity = 1;            /* K: jobs at once */
 static int server_socket = -1;
+static int server_lost = 0;             /* a write to the server failed */
+static volatile sig_atomic_t stop_requested = 0;
 
 static char message_buffer[MESSAGE_BUFFER_SIZE];
 static size_t message_length = 0;
@@ -95,6 +98,27 @@ static int write_all(int fd, const char *data, size_t length)
     return 0;
 }
 
+/* The handler only sets a flag: almost nothing is safe inside a handler,
+ * so the main loop does the real work when it sees the flag. */
+static void on_stop_signal(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
+
+static void install_signal_handlers(void)
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_stop_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);  /* no SA_RESTART: poll() wakes up at once */
+    sigaction(SIGINT, &action, NULL);
+    /* A write to a closed socket must fail with EPIPE, not kill the worker. */
+    signal(SIGPIPE, SIG_IGN);
+}
+
 static int connect_once(const char *host, const char *port)
 {
     struct addrinfo hints;
@@ -126,7 +150,7 @@ static int connect_retry(const char *host, const char *port)
 {
     double give_up_at = now_seconds() + CONNECT_WAIT_SECONDS;
 
-    for (;;) {
+    while (!stop_requested) {
         int fd = connect_once(host, port);
 
         if (fd >= 0)
@@ -176,11 +200,13 @@ static void send_report(const char *job_id, const char *outcome,
     char header[128];
     int header_length;
 
+    if (server_lost)
+        return;
     header_length = snprintf(header, sizeof header, "REPORT %s %zu %s\n",
                              job_id, output_length, outcome);
     if (write_all(server_socket, header, header_length) == -1 ||
         write_all(server_socket, output, output_length) == -1)
-        perror("worker: report");
+        server_lost = 1;
 }
 
 /* Reads the whole output file. Returns NULL (and length 0) if it cannot. */
@@ -249,6 +275,9 @@ static void run_child(int output_fd, const char *command)
     int null_fd;
 
     setpgid(0, 0);                      /* own group: kill(-pid) reaches all it starts */
+    signal(SIGPIPE, SIG_DFL);           /* an ignored signal stays ignored after exec */
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
     close(server_socket);               /* the job must not hold our connection */
     null_fd = open("/dev/null", O_RDONLY);
     if (null_fd >= 0) {
@@ -414,7 +443,7 @@ static int read_from_server(void)
 
 static void run_main_loop(void)
 {
-    for (;;) {
+    while (!stop_requested && !server_lost) {
         struct pollfd server_watch;
         int ready;
 
@@ -433,6 +462,34 @@ static void run_main_loop(void)
         reap_children();
         check_timeouts();
     }
+}
+
+/* SIGTERM, or the server is gone: kill every job, reap it, report it
+ * (KILLED SIGNAL 9) and leave. The reports are best effort: if the server
+ * cannot be reached the write fails (SIGPIPE is ignored) and we still exit. */
+static void shutdown_all(void)
+{
+    struct timeval send_timeout = { 1, 0 };
+    int slot;
+
+    setsockopt(server_socket, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout);
+    for (slot = 0; slot < job_capacity; slot++)
+        if (job_table[slot].in_use)
+            kill(-job_table[slot].pid, SIGKILL);
+    for (slot = 0; slot < job_capacity; slot++) {
+        struct job *job = &job_table[slot];
+        int status;
+        pid_t reaped;
+
+        if (!job->in_use)
+            continue;
+        do
+            reaped = waitpid(job->pid, &status, 0);
+        while (reaped < 0 && errno == EINTR);
+        if (reaped == job->pid)
+            finish(job, status);
+    }
+    close(server_socket);
 }
 
 static int parse_capacity(int argc, char **argv)
@@ -463,6 +520,7 @@ int main(int argc, char **argv)
         return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);   /* log lines appear at once, even in a file */
+    install_signal_handlers();
     server_socket = connect_retry(argv[1], argv[2]);
     if (server_socket < 0) {
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
@@ -476,6 +534,9 @@ int main(int argc, char **argv)
     }
     printf("worker: connected to %s:%s, K=%d\n", argv[1], argv[2], job_capacity);
     run_main_loop();
-    close(server_socket);
+    if (stop_requested)
+        printf("worker: stopping, killing the running jobs\n");
+    shutdown_all();
+    printf("worker: stopped\n");
     return 0;
 }
