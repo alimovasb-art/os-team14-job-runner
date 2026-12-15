@@ -15,6 +15,7 @@
  * One process, one poll() loop: every 100 ms, or sooner when the server
  * writes, it reads messages, reaps finished children and kills late jobs.
  */
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -38,6 +40,7 @@
 #define POLL_INTERVAL_MS        100
 #define CONNECT_WAIT_SECONDS    10
 #define CONNECT_RETRY_MS        200
+#define OUTPUT_LIMIT_BYTES      (64L * 1024 * 1024)
 
 /* Why the worker killed a job. waitpid() only says "killed by signal 9",
  * so the reason is written down before the kill. */
@@ -192,6 +195,19 @@ static struct job *find_free_slot(void)
     return NULL;
 }
 
+/* The id becomes part of a file name: allow only letters, digits and '-'. */
+static int valid_job_id(const char *job_id)
+{
+    const char *character;
+
+    if (*job_id == '\0')
+        return 0;
+    for (character = job_id; *character != '\0'; character++)
+        if (!isalnum((unsigned char)*character) && *character != '-')
+            return 0;
+    return 1;
+}
+
 /* REPORT <id> <length> <outcome>, then exactly <length> bytes: the output
  * may be anything, even without a final '\n', so its length goes first. */
 static void send_report(const char *job_id, const char *outcome,
@@ -272,6 +288,7 @@ static void finish(struct job *job, int status)
 /* Runs in the child after fork() and never returns. */
 static void run_child(int output_fd, const char *command)
 {
+    struct rlimit output_limit;
     int null_fd;
 
     setpgid(0, 0);                      /* own group: kill(-pid) reaches all it starts */
@@ -287,12 +304,17 @@ static void run_child(int output_fd, const char *command)
     dup2(output_fd, STDOUT_FILENO);     /* stdout and stderr in one file, in order */
     dup2(output_fd, STDERR_FILENO);
     close(output_fd);
+    output_limit.rlim_cur = OUTPUT_LIMIT_BYTES;
+    output_limit.rlim_max = OUTPUT_LIMIT_BYTES;
+    setrlimit(RLIMIT_FSIZE, &output_limit);   /* endless output must not fill the disk */
     execl("/bin/sh", "sh", "-c", command, (char *)NULL);
     dprintf(STDERR_FILENO, "worker: cannot run /bin/sh: %s\n", strerror(errno));
     _exit(127);
 }
 
-/* The only place that calls fork(). */
+/* The only place that calls fork(). If the job cannot even be started, the
+ * server still gets a REPORT (127, as sh says for "cannot run"), otherwise
+ * its slot on this worker would stay busy forever. */
 static void start_job(const char *job_id, int timeout_seconds, const char *command)
 {
     struct job *job = find_free_slot();
@@ -306,15 +328,14 @@ static void start_job(const char *job_id, int timeout_seconds, const char *comma
     snprintf(job->output_path, sizeof job->output_path, "/tmp/worker-%d-%s.out",
              (int)getpid(), job_id);
     output_fd = open(job->output_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (output_fd < 0) {
-        perror("worker: output file");
-        return;
-    }
-    pid = fork();
+    pid = output_fd < 0 ? -1 : fork();
     if (pid < 0) {
-        perror("worker: fork");
-        close(output_fd);
+        const char *problem = "worker: cannot start the job\n";
+
+        if (output_fd >= 0)
+            close(output_fd);
         unlink(job->output_path);
+        send_report(job_id, "DONE 127", problem, strlen(problem));
         return;
     }
     if (pid == 0)
@@ -390,7 +411,8 @@ static void handle_run(const char *arguments)
     int command_offset = 0;
 
     if (sscanf(arguments, "%31s %d %n", job_id, &timeout_seconds, &command_offset) != 2 ||
-        command_offset == 0 || arguments[command_offset] == '\0' || timeout_seconds < 1) {
+        command_offset == 0 || arguments[command_offset] == '\0' ||
+        timeout_seconds < 1 || !valid_job_id(job_id)) {
         fprintf(stderr, "worker: bad RUN message: %s\n", arguments);
         return;
     }
