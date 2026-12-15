@@ -23,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -125,6 +127,16 @@ static int connect_retry(const char *host, const char *port)
     return -1;
 }
 
+static struct job *find_job_by_pid(pid_t pid)
+{
+    int slot;
+
+    for (slot = 0; slot < job_capacity; slot++)
+        if (job_table[slot].in_use && job_table[slot].pid == pid)
+            return &job_table[slot];
+    return NULL;
+}
+
 static struct job *find_free_slot(void)
 {
     int slot;
@@ -133,6 +145,75 @@ static struct job *find_free_slot(void)
         if (!job_table[slot].in_use)
             return &job_table[slot];
     return NULL;
+}
+
+/* REPORT <id> <length> <outcome>, then exactly <length> bytes: the output
+ * may be anything, even without a final '\n', so its length goes first. */
+static void send_report(const char *job_id, const char *outcome,
+                        const char *output, size_t output_length)
+{
+    char header[128];
+    int header_length;
+
+    header_length = snprintf(header, sizeof header, "REPORT %s %zu %s\n",
+                             job_id, output_length, outcome);
+    if (write_all(server_socket, header, header_length) == -1 ||
+        write_all(server_socket, output, output_length) == -1)
+        perror("worker: report");
+}
+
+/* Reads the whole output file. Returns NULL (and length 0) if it cannot. */
+static char *read_file(const char *path, size_t *length)
+{
+    struct stat file_info;
+    char *data;
+    size_t done = 0;
+    int fd = open(path, O_RDONLY);
+
+    *length = 0;
+    if (fd < 0)
+        return NULL;
+    if (fstat(fd, &file_info) == -1 || (data = malloc(file_info.st_size + 1)) == NULL) {
+        close(fd);
+        return NULL;
+    }
+    while (done < (size_t)file_info.st_size) {
+        ssize_t received = read(fd, data + done, file_info.st_size - done);
+
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received <= 0)
+            break;
+        done += received;
+    }
+    close(fd);
+    *length = done;
+    return data;
+}
+
+/* Turns the waitpid() status into the outcome. */
+static void describe_outcome(int status, char *outcome, size_t size)
+{
+    if (WIFEXITED(status))
+        snprintf(outcome, size, "DONE %d", WEXITSTATUS(status));
+    else
+        snprintf(outcome, size, "KILLED SIGNAL %d", WTERMSIG(status));
+}
+
+/* A reaped job: report its outcome and output, then free its slot. */
+static void finish(struct job *job, int status)
+{
+    char outcome[64];
+    char *output;
+    size_t output_length;
+
+    describe_outcome(status, outcome, sizeof outcome);
+    printf("worker: finished %s %s\n", job->id, outcome);
+    output = read_file(job->output_path, &output_length);
+    send_report(job->id, outcome, output, output_length);
+    free(output);
+    unlink(job->output_path);
+    job->in_use = 0;
 }
 
 /* Runs in the child after fork() and never returns. */
@@ -188,6 +269,25 @@ static void start_job(const char *job_id, int timeout_seconds, const char *comma
     snprintf(job->id, sizeof job->id, "%s", job_id);
     job->pid = pid;
     printf("worker: started %s (pid %d, timeout %d s)\n", job_id, (int)pid, timeout_seconds);
+}
+
+/* Collects every child that has finished, without blocking. A finished
+ * child stays a zombie until its parent calls waitpid() for it. */
+static void reap_children(void)
+{
+    for (;;) {
+        int status;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        struct job *job;
+
+        if (pid < 0 && errno == EINTR)
+            continue;
+        if (pid <= 0)
+            break;                      /* 0: none finished yet, -1: no children */
+        job = find_job_by_pid(pid);
+        if (job != NULL)
+            finish(job, status);
+    }
 }
 
 /* RUN <id> <timeout> <command>: the command is the rest of the line and goes
@@ -264,6 +364,7 @@ static void run_main_loop(void)
             printf("worker: the server closed the connection\n");
             return;
         }
+        reap_children();
     }
 }
 
