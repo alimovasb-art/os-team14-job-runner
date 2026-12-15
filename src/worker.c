@@ -16,7 +16,9 @@
  * writes, it reads messages, reaps finished children and kills late jobs.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,11 +28,26 @@
 #include <unistd.h>
 
 #define MAX_JOBS                64      /* the largest K we accept */
+#define JOB_ID_SIZE             32
+#define OUTPUT_PATH_SIZE        96
+#define MESSAGE_BUFFER_SIZE     8192    /* a RUN line is at most ~3100 bytes */
+#define POLL_INTERVAL_MS        100
 #define CONNECT_WAIT_SECONDS    10
 #define CONNECT_RETRY_MS        200
 
+struct job {
+    int in_use;
+    char id[JOB_ID_SIZE];
+    pid_t pid;                          /* also the id of its process group */
+    char output_path[OUTPUT_PATH_SIZE];
+};
+
+static struct job job_table[MAX_JOBS];
 static int job_capacity = 1;            /* K: jobs at once */
 static int server_socket = -1;
+
+static char message_buffer[MESSAGE_BUFFER_SIZE];
+static size_t message_length = 0;
 
 static double now_seconds(void)
 {
@@ -108,6 +125,148 @@ static int connect_retry(const char *host, const char *port)
     return -1;
 }
 
+static struct job *find_free_slot(void)
+{
+    int slot;
+
+    for (slot = 0; slot < job_capacity; slot++)
+        if (!job_table[slot].in_use)
+            return &job_table[slot];
+    return NULL;
+}
+
+/* Runs in the child after fork() and never returns. */
+static void run_child(int output_fd, const char *command)
+{
+    int null_fd;
+
+    setpgid(0, 0);                      /* own group: kill(-pid) reaches all it starts */
+    close(server_socket);               /* the job must not hold our connection */
+    null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd >= 0) {
+        dup2(null_fd, STDIN_FILENO);
+        close(null_fd);
+    }
+    dup2(output_fd, STDOUT_FILENO);     /* stdout and stderr in one file, in order */
+    dup2(output_fd, STDERR_FILENO);
+    close(output_fd);
+    execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+    dprintf(STDERR_FILENO, "worker: cannot run /bin/sh: %s\n", strerror(errno));
+    _exit(127);
+}
+
+/* The only place that calls fork(). */
+static void start_job(const char *job_id, int timeout_seconds, const char *command)
+{
+    struct job *job = find_free_slot();
+    int output_fd;
+    pid_t pid;
+
+    if (job == NULL) {
+        fprintf(stderr, "worker: no free slot for %s (K=%d), ignored\n", job_id, job_capacity);
+        return;
+    }
+    snprintf(job->output_path, sizeof job->output_path, "/tmp/worker-%d-%s.out",
+             (int)getpid(), job_id);
+    output_fd = open(job->output_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (output_fd < 0) {
+        perror("worker: output file");
+        return;
+    }
+    pid = fork();
+    if (pid < 0) {
+        perror("worker: fork");
+        close(output_fd);
+        unlink(job->output_path);
+        return;
+    }
+    if (pid == 0)
+        run_child(output_fd, command);
+    close(output_fd);                   /* only the child writes the output */
+    setpgid(pid, pid);                  /* here too: whoever runs first, the group exists */
+    job->in_use = 1;
+    snprintf(job->id, sizeof job->id, "%s", job_id);
+    job->pid = pid;
+    printf("worker: started %s (pid %d, timeout %d s)\n", job_id, (int)pid, timeout_seconds);
+}
+
+/* RUN <id> <timeout> <command>: the command is the rest of the line and goes
+ * to sh -c as it is, never split into words here. */
+static void handle_run(const char *arguments)
+{
+    char job_id[JOB_ID_SIZE];
+    int timeout_seconds;
+    int command_offset = 0;
+
+    if (sscanf(arguments, "%31s %d %n", job_id, &timeout_seconds, &command_offset) != 2 ||
+        command_offset == 0 || arguments[command_offset] == '\0' || timeout_seconds < 1) {
+        fprintf(stderr, "worker: bad RUN message: %s\n", arguments);
+        return;
+    }
+    start_job(job_id, timeout_seconds, arguments + command_offset);
+}
+
+static void handle_message(const char *line)
+{
+    if (strncmp(line, "RUN ", 4) == 0)
+        handle_run(line + 4);
+    else
+        fprintf(stderr, "worker: unknown message: %s\n", line);
+}
+
+/* TCP is a stream of bytes: one write() by the server is not one read()
+ * here. Bytes are collected in message_buffer and every complete line is
+ * handled. Returns -1 when the server has closed the connection. */
+static int read_from_server(void)
+{
+    char *line_start = message_buffer;
+    char *newline;
+    ssize_t received = read(server_socket, message_buffer + message_length,
+                            sizeof message_buffer - message_length);
+
+    if (received < 0 && errno == EINTR)
+        return 0;
+    if (received <= 0)
+        return -1;
+    message_length += received;
+    while ((newline = memchr(line_start, '\n',
+                             message_buffer + message_length - line_start)) != NULL) {
+        *newline = '\0';
+        if (newline > line_start && newline[-1] == '\r')
+            newline[-1] = '\0';
+        handle_message(line_start);
+        line_start = newline + 1;
+    }
+    message_length -= line_start - message_buffer;
+    memmove(message_buffer, line_start, message_length);
+    if (message_length == sizeof message_buffer) {
+        fprintf(stderr, "worker: message too long, dropped\n");
+        message_length = 0;
+    }
+    return 0;
+}
+
+static void run_main_loop(void)
+{
+    for (;;) {
+        struct pollfd server_watch;
+        int ready;
+
+        server_watch.fd = server_socket;
+        server_watch.events = POLLIN;
+        server_watch.revents = 0;
+        ready = poll(&server_watch, 1, POLL_INTERVAL_MS);
+        if (ready < 0 && errno != EINTR) {
+            perror("worker: poll");
+            return;
+        }
+        if (ready > 0 && read_from_server() < 0) {
+            printf("worker: the server closed the connection\n");
+            return;
+        }
+    }
+}
+
 static int parse_capacity(int argc, char **argv)
 {
     char *end;
@@ -148,6 +307,7 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("worker: connected to %s:%s, K=%d\n", argv[1], argv[2], job_capacity);
+    run_main_loop();
     close(server_socket);
     return 0;
 }
