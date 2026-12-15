@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,11 +38,21 @@
 #define CONNECT_WAIT_SECONDS    10
 #define CONNECT_RETRY_MS        200
 
+/* Why the worker killed a job. waitpid() only says "killed by signal 9",
+ * so the reason is written down before the kill. */
+enum kill_reason {
+    REASON_NONE,
+    REASON_TIMEOUT,
+    REASON_CANCEL
+};
+
 struct job {
     int in_use;
     char id[JOB_ID_SIZE];
     pid_t pid;                          /* also the id of its process group */
     char output_path[OUTPUT_PATH_SIZE];
+    double deadline_seconds;
+    enum kill_reason reason;
 };
 
 static struct job job_table[MAX_JOBS];
@@ -127,6 +138,16 @@ static int connect_retry(const char *host, const char *port)
     return -1;
 }
 
+static struct job *find_job_by_id(const char *job_id)
+{
+    int slot;
+
+    for (slot = 0; slot < job_capacity; slot++)
+        if (job_table[slot].in_use && strcmp(job_table[slot].id, job_id) == 0)
+            return &job_table[slot];
+    return NULL;
+}
+
 static struct job *find_job_by_pid(pid_t pid)
 {
     int slot;
@@ -191,11 +212,17 @@ static char *read_file(const char *path, size_t *length)
     return data;
 }
 
-/* Turns the waitpid() status into the outcome. */
-static void describe_outcome(int status, char *outcome, size_t size)
+/* Turns the waitpid() status into the outcome. The reason counts only when
+ * a signal killed the job: a job that exited on its own is honestly DONE. */
+static void describe_outcome(const struct job *job, int status,
+                             char *outcome, size_t size)
 {
     if (WIFEXITED(status))
         snprintf(outcome, size, "DONE %d", WEXITSTATUS(status));
+    else if (job->reason == REASON_TIMEOUT)
+        snprintf(outcome, size, "KILLED TIMEOUT");
+    else if (job->reason == REASON_CANCEL)
+        snprintf(outcome, size, "CANCELLED");
     else
         snprintf(outcome, size, "KILLED SIGNAL %d", WTERMSIG(status));
 }
@@ -207,7 +234,7 @@ static void finish(struct job *job, int status)
     char *output;
     size_t output_length;
 
-    describe_outcome(status, outcome, sizeof outcome);
+    describe_outcome(job, status, outcome, sizeof outcome);
     printf("worker: finished %s %s\n", job->id, outcome);
     output = read_file(job->output_path, &output_length);
     send_report(job->id, outcome, output, output_length);
@@ -268,7 +295,42 @@ static void start_job(const char *job_id, int timeout_seconds, const char *comma
     job->in_use = 1;
     snprintf(job->id, sizeof job->id, "%s", job_id);
     job->pid = pid;
+    job->deadline_seconds = now_seconds() + timeout_seconds;
+    job->reason = REASON_NONE;
     printf("worker: started %s (pid %d, timeout %d s)\n", job_id, (int)pid, timeout_seconds);
+}
+
+/* First the reason, then the kill: waitpid() will only say "signal 9". */
+static void kill_job(struct job *job, enum kill_reason reason)
+{
+    if (job->reason == REASON_NONE)
+        job->reason = reason;
+    kill(-job->pid, SIGKILL);           /* minus: the whole group, sh and its children */
+}
+
+static void cancel_job(const char *job_id)
+{
+    struct job *job = find_job_by_id(job_id);
+
+    if (job == NULL)
+        return;                         /* already finished and reported */
+    printf("worker: cancelling %s\n", job_id);
+    kill_job(job, REASON_CANCEL);
+}
+
+static void check_timeouts(void)
+{
+    double now = now_seconds();
+    int slot;
+
+    for (slot = 0; slot < job_capacity; slot++) {
+        struct job *job = &job_table[slot];
+
+        if (job->in_use && job->reason == REASON_NONE && now >= job->deadline_seconds) {
+            printf("worker: %s timed out, killing group %d\n", job->id, (int)job->pid);
+            kill_job(job, REASON_TIMEOUT);
+        }
+    }
 }
 
 /* Collects every child that has finished, without blocking. A finished
@@ -308,8 +370,12 @@ static void handle_run(const char *arguments)
 
 static void handle_message(const char *line)
 {
+    char job_id[JOB_ID_SIZE];
+
     if (strncmp(line, "RUN ", 4) == 0)
         handle_run(line + 4);
+    else if (strncmp(line, "CANCEL ", 7) == 0 && sscanf(line + 7, "%31s", job_id) == 1)
+        cancel_job(job_id);
     else
         fprintf(stderr, "worker: unknown message: %s\n", line);
 }
@@ -365,6 +431,7 @@ static void run_main_loop(void)
             return;
         }
         reap_children();
+        check_timeouts();
     }
 }
 
