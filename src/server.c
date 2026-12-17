@@ -742,3 +742,120 @@ static void worker_session(int socket, int capacity)
     free(worker);
 }
 
+/* ---- Accepting connections --------------------------------------------- */
+
+static int listen_socket = -1;
+
+/* One thread per connection: a client that says nothing blocks only its own
+ * thread. The first line tells a worker (HELLO <K>) from a client. */
+static void *connection_thread(void *argument)
+{
+    int connection = *(int *)argument;
+    char line[JOURNAL_LINE];
+    int capacity;
+
+    free(argument);
+    if (read_line(connection, line, sizeof line) == 1) {
+        if (sscanf(line, "HELLO %d", &capacity) == 1 && capacity >= 1)
+            worker_session(connection, capacity);
+        else
+            client_request(connection, line);
+    }
+    close(connection);
+    return NULL;
+}
+
+static int listen_on(const char *port_text)
+{
+    struct sockaddr_in address;
+    int reuse = 1;
+    int port;
+    int fd;
+
+    if (parse_number(port_text, 1, 65535, &port) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    /* A new server takes the port at once after the old one stopped. */
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&address, sizeof address) == -1 || listen(fd, 64) == -1) {
+        int saved_errno = errno;
+
+        close(fd);
+        errno = saved_errno;
+        return -1;
+    }
+    return fd;
+}
+
+/* SIGTERM: say so, free the port and leave. Only async-signal-safe calls
+ * here. Nothing is lost: every change is already in the journal. */
+static void on_terminate(int signal_number)
+{
+    static const char message[] = "server: SIGTERM, stopping\n";
+    ssize_t ignored;
+
+    (void)signal_number;
+    ignored = write(STDOUT_FILENO, message, sizeof message - 1);
+    (void)ignored;
+    close(listen_socket);
+    _exit(0);
+}
+
+static void serve_forever(void)
+{
+    for (;;) {
+        int connection = accept(listen_socket, NULL, NULL);
+        pthread_t thread;
+        int *argument;
+
+        if (connection < 0)
+            continue;                   /* EINTR, or a client that already left */
+        argument = malloc(sizeof *argument);
+        if (argument == NULL) {
+            close(connection);
+            continue;
+        }
+        *argument = connection;
+        if (pthread_create(&thread, NULL, connection_thread, argument) != 0) {
+            close(connection);
+            free(argument);
+            continue;
+        }
+        pthread_detach(thread);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    struct sigaction action;
+
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <port>\n", argv[0]);
+        return 1;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);   /* log lines appear at once, even in a file */
+    signal(SIGPIPE, SIG_IGN);           /* a peer that left: write() fails, we live on */
+    if (replay() != 0)
+        return 1;
+    listen_socket = listen_on(argv[1]);
+    if (listen_socket < 0) {
+        fprintf(stderr, "server: cannot listen on port %s: %s\n", argv[1], strerror(errno));
+        return 1;
+    }
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_terminate;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
+    printf("server: listening on port %s\n", argv[1]);
+    serve_forever();
+    return 0;
+}
