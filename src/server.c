@@ -7,16 +7,26 @@
  * the job table, the journal jobs.log, replay at start, the answers to
  * clients and the REPORT of workers. Every change of a job goes through
  * commit(): first the line is on the disk, then the table changes, and
- * only then the answer leaves.
+ * only then the answer leaves. The state of a job is changed in one place
+ * only, apply_state().
+ *
+ * Component "Scheduler and policy", owner: Muxiddinov Sardorbek:
+ * eff_prio(), pick_next(), pick_worker(), dispatch_locked().
  */
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -276,18 +286,34 @@ static int set_state(struct job *job, const char *state_text)
 }
 
 /* A job that was RUNNING when the server died is QUEUED again and runs
- * again from the start: nobody knows how far it got. This is not written
- * to the journal: replaying the same journal again gives the same table. */
+ * again from the start: nobody knows how far it got. The change goes
+ * through apply() but not into the journal: replaying the same journal
+ * again gives the same table. */
 static void requeue_running_jobs(void)
 {
+    char job_id[JOB_ID_SIZE];
+    char line[JOURNAL_LINE];
     int index;
 
     for (index = 0; index < job_count; index++) {
         if (job_table[index].state == STATE_RUNNING) {
-            job_table[index].state = STATE_QUEUED;
-            job_table[index].queued_since_seconds = now_seconds();
+            job_id_of(&job_table[index], job_id, sizeof job_id);
+            snprintf(line, sizeof line, "STATE %s QUEUED", job_id);
+            apply(line);
         }
     }
+}
+
+/* The waiting time of a job does not survive a restart: the clock starts
+ * again. Every QUEUED job starts waiting at the same moment, so that on a
+ * tie the older job still goes first, as before the crash. */
+static void restart_waiting_clocks(void)
+{
+    double now = now_seconds();
+    int index;
+
+    for (index = 0; index < job_count; index++)
+        job_table[index].queued_since_seconds = now;
 }
 
 /* At start, before the server listens (one thread, so no mutex yet):
@@ -305,6 +331,7 @@ static int replay(void)
     }
     journal_read_close(reader);
     requeue_running_jobs();
+    restart_waiting_clocks();
     if (mkdir(OUTPUT_DIRECTORY, 0755) == -1 && errno != EEXIST) {
         perror("server: mkdir " OUTPUT_DIRECTORY);
         return -1;
@@ -317,3 +344,4 @@ static int replay(void)
     printf("server: replayed %d journal lines, %d jobs\n", line_count, job_count);
     return 0;
 }
+
