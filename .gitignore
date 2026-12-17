@@ -9,6 +9,7 @@ client
 *.o
 
 # test output
+trace/
 tests/*.out
 tests/id.*
 

@@ -1,28 +1,22 @@
-# Job runner - SOC 3010 term project.   make [TEAM=<your team number>]
-# Builds ./server ./worker ./client on a fresh Ubuntu (build-essential only).
-TEAM   ?= 14
-CC     ?= gcc
-CFLAGS ?= -Wall -Wextra -O2 -g
-CFLAGS += -DTEAM=$(TEAM)
-
-HDRS = src/net.h src/journal.h
+# Builds the three programs on a fresh Ubuntu (build-essential is enough).
+# TEAM is the team number: job ids are T$(TEAM)-1, T$(TEAM)-2, ...
+TEAM ?= 14
+CC = gcc
+CFLAGS = -Wall -Wextra -DTEAM=$(TEAM)
 
 all: server worker client
 
-server: src/server.c $(HDRS)
-	$(CC) $(CFLAGS) -pthread -o $@ src/server.c
+# The server runs one thread per connection: -pthread.
+server: src/server.c src/journal.h
+	$(CC) $(CFLAGS) -pthread -o server src/server.c
 
-worker: src/worker.c $(HDRS)
-	$(CC) $(CFLAGS) -o $@ src/worker.c
+worker: src/worker.c
+	$(CC) $(CFLAGS) -o worker src/worker.c
 
-client: src/client.c $(HDRS)
-	$(CC) $(CFLAGS) -o $@ src/client.c
-
-check: all
-	bash tests/selfcheck.sh
+client: src/client.c
+	$(CC) $(CFLAGS) -o client src/client.c
 
 clean:
-	rm -f server worker client jobs.log
-	rm -rf out
+	rm -f server worker client
 
-.PHONY: all check clean
+.PHONY: all clean
