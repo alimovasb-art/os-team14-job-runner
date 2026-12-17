@@ -345,3 +345,156 @@ static int replay(void)
     return 0;
 }
 
+/* ---- Connections: one message is one line ------------------------------ */
+
+#define MAX_OUTPUT_BYTES        (128L * 1024 * 1024)
+#define WORKER_SEND_TIMEOUT_SECONDS 2
+
+/* A socket or a file may take only part of a buffer in one write(). */
+static int write_all(int fd, const char *data, size_t length)
+{
+    while (length > 0) {
+        ssize_t written = write(fd, data, length);
+
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written <= 0)
+            return -1;
+        data += written;
+        length -= written;
+    }
+    return 0;
+}
+
+/* Sends one message: the formatted text and its '\n', in one write. */
+static int send_line(int fd, const char *format, ...)
+{
+    char line[JOURNAL_LINE + 64];
+    va_list arguments;
+    int length;
+
+    va_start(arguments, format);
+    length = vsnprintf(line, sizeof line - 1, format, arguments);
+    va_end(arguments);
+    if (length < 0 || length >= (int)sizeof line - 1)
+        return -1;
+    line[length] = '\n';
+    return write_all(fd, line, length + 1);
+}
+
+/* TCP is a stream: one write() of the sender is not one read() here, so a
+ * message is read byte by byte up to its '\n'. Returns 1 with a line, 0 when
+ * the connection closed first (a half line is dropped, never handled),
+ * -1 on an error or a line longer than size. */
+static int read_line(int fd, char *line, int size)
+{
+    int length = 0;
+    char character;
+
+    for (;;) {
+        ssize_t received = read(fd, &character, 1);
+
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received <= 0)
+            return received == 0 ? 0 : -1;
+        if (character == '\n')
+            break;
+        if (length == size - 1)
+            return -1;
+        line[length++] = character;
+    }
+    if (length > 0 && line[length - 1] == '\r')
+        length--;
+    line[length] = '\0';
+    return 1;
+}
+
+/* Exactly length bytes, for the output that follows a REPORT. */
+static int read_exact(int fd, char *data, size_t length)
+{
+    while (length > 0) {
+        ssize_t received = read(fd, data, length);
+
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received <= 0)
+            return -1;
+        data += received;
+        length -= received;
+    }
+    return 0;
+}
+
+struct worker {
+    int socket;
+    int number;                         /* worker#N in the log */
+    int capacity;                       /* K, from HELLO */
+    int busy;                           /* jobs sent and not yet reported */
+    struct worker *next;
+};
+
+static struct worker *worker_list = NULL;   /* mutex held to use it */
+static int workers_ever_connected = 0;
+
+/* ---- Scheduler and policy (owner: Muxiddinov Sardorbek) ----------------
+ * dispatch_locked() is called with the mutex held after every change that
+ * may let a job start: a submit, a worker that connects, a REPORT, a worker
+ * that leaves. For every start it calls set_state(job, "RUNNING") first,
+ * and only if that succeeded it sets job->worker, counts the slot
+ * (worker->busy++) and sends RUN <id> <timeout> <command> to the worker. */
+static void dispatch_locked(void);
+
+/* ---- Output files ------------------------------------------------------ */
+
+static void output_path_of(const char *job_id, char *path, size_t size)
+{
+    snprintf(path, size, OUTPUT_DIRECTORY "/%s.out", job_id);
+}
+
+/* The output goes to out/<id>.out and to the disk before the job is
+ * journalled as finished, so "finished" always means "its output is there".
+ * The directory is synced too: the new file name must be on the disk. */
+static int save_output(const char *job_id, const char *output, size_t length)
+{
+    char path[64];
+    int file;
+    int directory;
+    int result = 0;
+
+    output_path_of(job_id, path, sizeof path);
+    file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file < 0)
+        return -1;
+    if (write_all(file, output, length) == -1 || fsync(file) == -1)
+        result = -1;
+    close(file);
+    directory = open(OUTPUT_DIRECTORY, O_RDONLY);
+    if (directory >= 0) {
+        fsync(directory);
+        close(directory);
+    }
+    return result;
+}
+
+/* The saved output, or NULL and length 0 if there is none (a job that was
+ * cancelled before it ran has no output file). */
+static char *read_output(const char *job_id, size_t *length)
+{
+    char path[64];
+    struct stat file_info;
+    char *output;
+    int file;
+
+    *length = 0;
+    output_path_of(job_id, path, sizeof path);
+    file = open(path, O_RDONLY);
+    if (file < 0)
+        return NULL;
+    output = fstat(file, &file_info) == 0 ? malloc(file_info.st_size + 1) : NULL;
+    if (output != NULL && read_exact(file, output, file_info.st_size) == 0)
+        *length = file_info.st_size;
+    close(file);
+    return output;
+}
+
