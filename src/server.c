@@ -498,3 +498,134 @@ static char *read_output(const char *job_id, size_t *length)
     return output;
 }
 
+/* ---- Client requests: one request, one answer "<code> <text>" ---------- */
+
+/* SUBMIT <timeout> <priority> <command>. The answer leaves only after the
+ * SUBMIT line is in the journal: a printed id is never lost. */
+static void do_submit(int client, const char *arguments)
+{
+    char job_id[JOB_ID_SIZE];
+    char line[JOURNAL_LINE];
+    const char *command;
+    int timeout_seconds;
+    int priority;
+    int command_offset = 0;
+
+    if (sscanf(arguments, "%d %d %n", &timeout_seconds, &priority, &command_offset) != 2 ||
+        command_offset == 0 || timeout_seconds < 1 || priority < 0 || priority > 9 ||
+        arguments[command_offset] == '\0' ||
+        strlen(arguments + command_offset) > MAX_COMMAND_LENGTH) {
+        send_line(client, "3 bad SUBMIT: timeout >= 1, priority 0-9, command 1-%d bytes",
+                  MAX_COMMAND_LENGTH);
+        return;
+    }
+    command = arguments + command_offset;
+    pthread_mutex_lock(&job_table_mutex);
+    snprintf(job_id, sizeof job_id, "T%d-%d", TEAM, job_count + 1);
+    snprintf(line, sizeof line, "SUBMIT %s %d %d %s", job_id, timeout_seconds, priority, command);
+    if (commit(line) != 0) {
+        pthread_mutex_unlock(&job_table_mutex);
+        send_line(client, "3 the server cannot write its journal");
+        return;
+    }
+    printf("server: accepted %s (timeout %d s, priority %d): %s\n",
+           job_id, timeout_seconds, priority, command);
+    dispatch_locked();
+    pthread_mutex_unlock(&job_table_mutex);
+    send_line(client, "0 %s", job_id);
+}
+
+static void do_status(int client, const char *job_id)
+{
+    char state_text[STATE_TEXT_SIZE];
+    struct job *job;
+    int found;
+
+    pthread_mutex_lock(&job_table_mutex);
+    job = find_job(job_id);
+    found = job != NULL;
+    if (found)
+        state_str(job, state_text, sizeof state_text);
+    pthread_mutex_unlock(&job_table_mutex);
+    if (found)
+        send_line(client, "0 %s %s", job_id, state_text);
+    else
+        send_line(client, "2 %s UNKNOWN", job_id);
+}
+
+/* A QUEUED job is simply CANCELLED. A RUNNING one is CANCELLED at once too
+ * (status shows it immediately), and its worker gets CANCEL <id>: it kills
+ * the job's process group and REPORTs later, which frees the slot. */
+static void do_cancel(int client, const char *job_id)
+{
+    const char *answer = "CANCELLED";
+    struct job *job;
+    int code = 0;
+
+    pthread_mutex_lock(&job_table_mutex);
+    job = find_job(job_id);
+    if (job == NULL) {
+        code = 2;
+        answer = "UNKNOWN";
+    } else if (is_finished(job)) {
+        code = 1;
+        answer = "ALREADY FINISHED";
+    } else if (set_state(job, "CANCELLED") != 0) {
+        code = 3;
+        answer = "cannot write the journal";
+    } else {
+        if (job->worker != NULL)
+            send_line(job->worker->socket, "CANCEL %s", job_id);
+        printf("server: cancelled %s\n", job_id);
+    }
+    pthread_mutex_unlock(&job_table_mutex);
+    send_line(client, "%d %s %s", code, job_id, answer);
+}
+
+/* The output may have any length and need not end in '\n', so the answer
+ * is "OK <length>" and then exactly <length> bytes. */
+static void do_fetch(int client, const char *job_id)
+{
+    struct job *job;
+    char *output;
+    size_t length;
+    int found;
+    int finished = 0;
+
+    pthread_mutex_lock(&job_table_mutex);
+    job = find_job(job_id);
+    found = job != NULL;
+    if (found)
+        finished = is_finished(job);
+    pthread_mutex_unlock(&job_table_mutex);
+    if (!found) {
+        send_line(client, "2 %s UNKNOWN", job_id);
+        return;
+    }
+    if (!finished) {
+        send_line(client, "1 %s NOT FINISHED", job_id);
+        return;
+    }
+    output = read_output(job_id, &length);
+    if (send_line(client, "OK %zu", length) == 0)
+        write_all(client, output, length);
+    free(output);
+}
+
+static void client_request(int client, const char *line)
+{
+    char job_id[JOB_ID_SIZE];
+
+    printf("server: client connected: %.40s\n", line);
+    if (strncmp(line, "SUBMIT ", 7) == 0)
+        do_submit(client, line + 7);
+    else if (strncmp(line, "STATUS ", 7) == 0 && sscanf(line + 7, "%31s", job_id) == 1)
+        do_status(client, job_id);
+    else if (strncmp(line, "CANCEL ", 7) == 0 && sscanf(line + 7, "%31s", job_id) == 1)
+        do_cancel(client, job_id);
+    else if (strncmp(line, "FETCH ", 6) == 0 && sscanf(line + 6, "%31s", job_id) == 1)
+        do_fetch(client, job_id);
+    else
+        send_line(client, "3 unknown request");
+}
+
