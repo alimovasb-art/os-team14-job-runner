@@ -1,0 +1,196 @@
+/* server.c - keeps the job table and its journal, serves clients and workers.
+ * SOC 3010 Operating Systems, Term Project, team 14.
+ *
+ *   ./server <port>
+ *
+ * Component "Durability and recovery", owner: Alaverdyan Yuriy:
+ * the job table, the journal jobs.log, replay at start, the answers to
+ * clients and the REPORT of workers. Every change of a job goes through
+ * commit(): first the line is on the disk, then the table changes, and
+ * only then the answer leaves.
+ */
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "journal.h"
+
+#ifndef TEAM
+#define TEAM 14                         /* the Makefile passes -DTEAM=14 */
+#endif
+
+#define JOURNAL_PATH            "jobs.log"
+#define OUTPUT_DIRECTORY        "out"
+#define MAX_COMMAND_LENGTH      3000
+#define JOB_ID_SIZE             32
+#define STATE_TEXT_SIZE         32
+
+enum job_state {
+    STATE_QUEUED,
+    STATE_RUNNING,
+    STATE_DONE,                         /* exit code in final_value */
+    STATE_KILLED_TIMEOUT,
+    STATE_KILLED_SIGNAL,                /* signal number in final_value */
+    STATE_CANCELLED
+};
+
+struct worker;                          /* one connected worker */
+
+struct job {
+    int number;                         /* the n of T14-n */
+    enum job_state state;
+    int final_value;
+    int timeout_seconds;
+    int priority;
+    char *command;
+    double queued_since_seconds;        /* for aging; starts again after a restart */
+    struct worker *worker;              /* who holds the job; NULL when nobody does */
+};
+
+/* Job T14-n is job_table[n - 1]: ids are issued in order and never twice.
+ * The table grows with realloc(), so a struct job pointer is valid only
+ * while job_table_mutex is held. */
+static struct job *job_table = NULL;
+static int job_count = 0;
+static int job_table_capacity = 0;
+static pthread_mutex_t job_table_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static double now_seconds(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec + now.tv_nsec / 1e9;
+}
+
+static int is_finished(const struct job *job)
+{
+    return job->state != STATE_QUEUED && job->state != STATE_RUNNING;
+}
+
+static void job_id_of(const struct job *job, char *job_id, size_t size)
+{
+    snprintf(job_id, size, "T%d-%d", TEAM, job->number);
+}
+
+/* "T14-7" is job 7. The format is checked strictly, so that "T14-007",
+ * "T14-7x" or "T12-7" are unknown ids and not job 7. Mutex held. */
+static struct job *find_job(const char *job_id)
+{
+    char prefix[16];
+    int prefix_length = snprintf(prefix, sizeof prefix, "T%d-", TEAM);
+    const char *digit;
+    long number = 0;
+
+    if (strncmp(job_id, prefix, prefix_length) != 0)
+        return NULL;
+    digit = job_id + prefix_length;
+    if (*digit < '1' || *digit > '9')   /* empty, or a leading zero */
+        return NULL;
+    for (; *digit != '\0'; digit++) {
+        if (!isdigit((unsigned char)*digit) || number > job_count)
+            return NULL;
+        number = number * 10 + (*digit - '0');
+    }
+    if (number > job_count)
+        return NULL;
+    return &job_table[number - 1];
+}
+
+/* Adds the next job, T14-(job_count + 1), as QUEUED. NULL if out of memory.
+ * Mutex held. */
+static struct job *add_job(int timeout_seconds, int priority, const char *command)
+{
+    struct job *job;
+
+    if (job_count == job_table_capacity) {
+        int bigger_capacity = job_table_capacity == 0 ? 64 : job_table_capacity * 2;
+        struct job *bigger_table = realloc(job_table, bigger_capacity * sizeof *bigger_table);
+
+        if (bigger_table == NULL)
+            return NULL;
+        job_table = bigger_table;
+        job_table_capacity = bigger_capacity;
+    }
+    job = &job_table[job_count];
+    job->command = strdup(command);
+    if (job->command == NULL)
+        return NULL;
+    job_count++;
+    job->number = job_count;
+    job->state = STATE_QUEUED;
+    job->final_value = 0;
+    job->timeout_seconds = timeout_seconds;
+    job->priority = priority;
+    job->queued_since_seconds = now_seconds();
+    job->worker = NULL;
+    return job;
+}
+
+/* The state as the client prints it: "QUEUED", "DONE 0", "KILLED SIGNAL 9"... */
+static void state_str(const struct job *job, char *text, size_t size)
+{
+    switch (job->state) {
+    case STATE_QUEUED:          snprintf(text, size, "QUEUED"); break;
+    case STATE_RUNNING:         snprintf(text, size, "RUNNING"); break;
+    case STATE_DONE:            snprintf(text, size, "DONE %d", job->final_value); break;
+    case STATE_KILLED_TIMEOUT:  snprintf(text, size, "KILLED TIMEOUT"); break;
+    case STATE_KILLED_SIGNAL:   snprintf(text, size, "KILLED SIGNAL %d", job->final_value); break;
+    case STATE_CANCELLED:       snprintf(text, size, "CANCELLED"); break;
+    }
+}
+
+/* Digits only, nothing after them, between low and high. */
+static int parse_number(const char *text, int low, int high, int *value)
+{
+    char *end;
+    long number;
+
+    if (!isdigit((unsigned char)*text))
+        return -1;
+    errno = 0;
+    number = strtol(text, &end, 10);
+    if (*end != '\0' || errno != 0 || number < low || number > high)
+        return -1;
+    *value = (int)number;
+    return 0;
+}
+
+/* The reverse of state_str(). Returns -1 for any other text. */
+static int parse_state(const char *text, enum job_state *state, int *value)
+{
+    *value = 0;
+    if (strcmp(text, "QUEUED") == 0)
+        *state = STATE_QUEUED;
+    else if (strcmp(text, "RUNNING") == 0)
+        *state = STATE_RUNNING;
+    else if (strcmp(text, "KILLED TIMEOUT") == 0)
+        *state = STATE_KILLED_TIMEOUT;
+    else if (strcmp(text, "CANCELLED") == 0)
+        *state = STATE_CANCELLED;
+    else if (strncmp(text, "DONE ", 5) == 0 && parse_number(text + 5, 0, 255, value) == 0)
+        *state = STATE_DONE;
+    else if (strncmp(text, "KILLED SIGNAL ", 14) == 0 &&
+             parse_number(text + 14, 1, 64, value) == 0)
+        *state = STATE_KILLED_SIGNAL;
+    else
+        return -1;
+    return 0;
+}
+
+/* A worker's REPORT must carry a final state, never QUEUED or RUNNING. */
+static int valid_final(const char *outcome)
+{
+    enum job_state state;
+    int value;
+
+    return parse_state(outcome, &state, &value) == 0 &&
+           state != STATE_QUEUED && state != STATE_RUNNING;
+}
