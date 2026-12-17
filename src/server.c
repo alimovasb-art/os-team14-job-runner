@@ -194,3 +194,55 @@ static int valid_final(const char *outcome)
     return parse_state(outcome, &state, &value) == 0 &&
            state != STATE_QUEUED && state != STATE_RUNNING;
 }
+
+/* SUBMIT <id> <timeout> <priority> <command>: the command is the rest of
+ * the line. Ids come in order, so the id must be the next one. */
+static void apply_submit(const char *arguments)
+{
+    char job_id[JOB_ID_SIZE];
+    char next_id[JOB_ID_SIZE];
+    int timeout_seconds;
+    int priority;
+    int command_offset = 0;
+
+    if (sscanf(arguments, "%31s %d %d %n", job_id, &timeout_seconds, &priority,
+               &command_offset) != 3 || command_offset == 0 ||
+        arguments[command_offset] == '\0')
+        return;
+    snprintf(next_id, sizeof next_id, "T%d-%d", TEAM, job_count + 1);
+    if (strcmp(job_id, next_id) != 0)
+        return;
+    add_job(timeout_seconds, priority, arguments + command_offset);
+}
+
+/* STATE <id> <state>, for example "STATE T14-7 DONE 0". */
+static void apply_state(const char *arguments)
+{
+    char job_id[JOB_ID_SIZE];
+    int id_length = 0;
+    struct job *job;
+    enum job_state state;
+    int value;
+
+    if (sscanf(arguments, "%31s%n", job_id, &id_length) != 1 || arguments[id_length] != ' ')
+        return;
+    job = find_job(job_id);
+    if (job == NULL || parse_state(arguments + id_length + 1, &state, &value) != 0)
+        return;
+    job->state = state;
+    job->final_value = value;
+    if (state == STATE_QUEUED)
+        job->queued_since_seconds = now_seconds();
+}
+
+/* Changes the table by one journal line and does nothing else. It never
+ * writes to the journal: replay() calls it for lines that are already
+ * there, and would otherwise write every line a second time.
+ * A line it does not understand is skipped. Mutex held. */
+static void apply(const char *line)
+{
+    if (strncmp(line, "SUBMIT ", 7) == 0)
+        apply_submit(line + 7);
+    else if (strncmp(line, "STATE ", 6) == 0)
+        apply_state(line + 6);
+}
