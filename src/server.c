@@ -629,3 +629,116 @@ static void client_request(int client, const char *line)
         send_line(client, "3 unknown request");
 }
 
+/* ---- Workers ----------------------------------------------------------- */
+
+/* Mutex held. Only a REPORT from the worker that holds the job counts.
+ * A finished job is final: a late REPORT (it was cancelled meanwhile)
+ * changes nothing, but the slot is freed all the same. */
+static void finish_job(struct worker *worker, const char *job_id, const char *outcome,
+                       const char *output, size_t length)
+{
+    struct job *job = find_job(job_id);
+
+    if (job == NULL || job->worker != worker) {
+        fprintf(stderr, "server: REPORT for %s ignored: not on worker#%d\n",
+                job_id, worker->number);
+        return;
+    }
+    if (job->state == STATE_RUNNING) {
+        if (!valid_final(outcome) || save_output(job_id, output, length) != 0) {
+            fprintf(stderr, "server: no usable result for %s, it runs again\n", job_id);
+            set_state(job, "QUEUED");
+        } else if (set_state(job, outcome) == 0) {
+            printf("server: finished %s %s\n", job_id, outcome);
+        }
+    }
+    job->worker = NULL;
+    worker->busy--;
+}
+
+/* REPORT <id> <length> <outcome>, then <length> bytes of output. The bytes
+ * are read before the mutex is taken: a slow worker must not stop the rest.
+ * Returns -1 if the worker broke the protocol. */
+static int handle_report(struct worker *worker, const char *arguments)
+{
+    char job_id[JOB_ID_SIZE];
+    unsigned long length;
+    int outcome_offset = 0;
+    char *output;
+
+    if (sscanf(arguments, "%31s %lu %n", job_id, &length, &outcome_offset) != 2 ||
+        outcome_offset == 0 || length > MAX_OUTPUT_BYTES)
+        return -1;
+    output = malloc(length + 1);
+    if (output == NULL || read_exact(worker->socket, output, length) != 0) {
+        free(output);
+        return -1;
+    }
+    pthread_mutex_lock(&job_table_mutex);
+    finish_job(worker, job_id, arguments + outcome_offset, output, length);
+    dispatch_locked();
+    pthread_mutex_unlock(&job_table_mutex);
+    free(output);
+    return 0;
+}
+
+/* The worker's connection ended: it stopped or died. Its RUNNING jobs go
+ * back to the queue so that they are not lost with it (our decision: the
+ * task says nothing about this case). */
+static void worker_disconnected(struct worker *worker)
+{
+    struct worker **link;
+    int index;
+
+    pthread_mutex_lock(&job_table_mutex);
+    for (index = 0; index < job_count; index++) {
+        struct job *job = &job_table[index];
+
+        if (job->worker != worker)
+            continue;
+        if (job->state == STATE_RUNNING)
+            set_state(job, "QUEUED");
+        job->worker = NULL;
+    }
+    for (link = &worker_list; *link != NULL; link = &(*link)->next) {
+        if (*link == worker) {
+            *link = worker->next;
+            break;
+        }
+    }
+    printf("server: worker#%d disconnected\n", worker->number);
+    dispatch_locked();
+    pthread_mutex_unlock(&job_table_mutex);
+}
+
+/* A worker said HELLO <K>. This thread reads its REPORTs until it leaves. */
+static void worker_session(int socket, int capacity)
+{
+    struct timeval send_timeout = { WORKER_SEND_TIMEOUT_SECONDS, 0 };
+    struct worker *worker = calloc(1, sizeof *worker);
+    char line[256];
+
+    if (worker == NULL)
+        return;
+    /* RUN and CANCEL are sent with the mutex held: a worker that stops
+     * reading must not stop the whole server. */
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof send_timeout);
+    worker->socket = socket;
+    worker->capacity = capacity;
+    pthread_mutex_lock(&job_table_mutex);
+    worker->number = ++workers_ever_connected;
+    worker->next = worker_list;
+    worker_list = worker;
+    printf("server: worker#%d connected, K=%d\n", worker->number, capacity);
+    dispatch_locked();
+    pthread_mutex_unlock(&job_table_mutex);
+    while (read_line(socket, line, sizeof line) == 1) {
+        if (strncmp(line, "REPORT ", 7) != 0 || handle_report(worker, line + 7) != 0) {
+            fprintf(stderr, "server: bad message from worker#%d: %s\n", worker->number, line);
+            break;
+        }
+    }
+    worker_disconnected(worker);
+    free(worker);
+}
+
