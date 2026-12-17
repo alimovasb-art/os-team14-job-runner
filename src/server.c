@@ -246,3 +246,74 @@ static void apply(const char *line)
     else if (strncmp(line, "STATE ", 6) == 0)
         apply_state(line + 6);
 }
+
+/* The journal, open for appending; set by replay() before the server listens. */
+static int journal_fd = -1;
+
+/* The one way to change a job. First the line goes to the journal, and is
+ * on the disk when journal_append() returns (it calls fsync); only then
+ * the table changes. If the line could not be written, nothing changes.
+ * Mutex held: the order of the lines in the file is the order of changes. */
+static int commit(const char *line)
+{
+    if (journal_append(journal_fd, line) != 0) {
+        fprintf(stderr, "server: cannot write the journal: %s\n", line);
+        return -1;
+    }
+    apply(line);
+    return 0;
+}
+
+/* commit() of "STATE <id> <state_text>". Mutex held. */
+static int set_state(struct job *job, const char *state_text)
+{
+    char job_id[JOB_ID_SIZE];
+    char line[JOURNAL_LINE];
+
+    job_id_of(job, job_id, sizeof job_id);
+    snprintf(line, sizeof line, "STATE %s %s", job_id, state_text);
+    return commit(line);
+}
+
+/* A job that was RUNNING when the server died is QUEUED again and runs
+ * again from the start: nobody knows how far it got. This is not written
+ * to the journal: replaying the same journal again gives the same table. */
+static void requeue_running_jobs(void)
+{
+    int index;
+
+    for (index = 0; index < job_count; index++) {
+        if (job_table[index].state == STATE_RUNNING) {
+            job_table[index].state = STATE_QUEUED;
+            job_table[index].queued_since_seconds = now_seconds();
+        }
+    }
+}
+
+/* At start, before the server listens (one thread, so no mutex yet):
+ * rebuild the table from the journal, line by line, with apply() alone.
+ * No journal yet is a first start, not an error. Returns -1 on failure. */
+static int replay(void)
+{
+    char line[JOURNAL_LINE];
+    int reader = journal_read_open(JOURNAL_PATH);
+    int line_count = 0;
+
+    while (journal_next(reader, line, sizeof line) == 1) {
+        apply(line);
+        line_count++;
+    }
+    journal_read_close(reader);
+    requeue_running_jobs();
+    if (mkdir(OUTPUT_DIRECTORY, 0755) == -1 && errno != EEXIST) {
+        perror("server: mkdir " OUTPUT_DIRECTORY);
+        return -1;
+    }
+    journal_fd = journal_open(JOURNAL_PATH);   /* cuts a half-written last line */
+    if (journal_fd < 0) {
+        perror("server: " JOURNAL_PATH);
+        return -1;
+    }
+    printf("server: replayed %d journal lines, %d jobs\n", line_count, job_count);
+    return 0;
+}
