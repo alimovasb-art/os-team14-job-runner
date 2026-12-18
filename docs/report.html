@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SOC 3010 Term Project, team 14</title>
+<style>
+  @page { size: A4; margin: 13mm 14mm; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 9.2pt; line-height: 1.33; color: #111; }
+  .title { font-size: 14pt; font-weight: bold; margin: 0 0 1mm 0; }
+  .sub { font-size: 8.6pt; color: #333; margin-bottom: 3mm; }
+  h2 { font-size: 10.8pt; margin: 3.6mm 0 1.2mm 0; border-bottom: 1px solid #888; padding-bottom: 0.4mm; break-after: avoid; }
+  table, pre { break-inside: avoid; }
+  p { margin: 1mm 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1.2mm 0; font-size: 8.4pt; }
+  th, td { border: 1px solid #999; padding: 0.7mm 1.6mm; text-align: left; vertical-align: top; }
+  th { background: #eee; }
+  code, pre { font-family: Consolas, "Courier New", monospace; font-size: 7.7pt; }
+  pre { background: #f4f4f4; border: 1px solid #ccc; padding: 1.2mm 2mm; margin: 1.2mm 0; line-height: 1.25; }
+  ol, ul { margin: 0.8mm 0 0.8mm 5mm; padding-left: 2mm; }
+  li { margin: 0.3mm 0; }
+  svg { display: block; margin: 1mm auto; }
+</style>
+</head>
+<body>
+
+<div class="title">SOC 3010 Term Project: job runner, team 14</div>
+<div class="sub">Muxiddinov Sardorbek, Alaverdyan Yuriy, Alimov Azizbek (leader), Ashirov Asan &middot;
+repository: github.com/alimovasb-art/os-team14-job-runner</div>
+
+<h2>1. Design in one diagram</h2>
+<svg width="640" height="205" viewBox="0 0 700 225" xmlns="http://www.w3.org/2000/svg" font-family="Arial, Helvetica, sans-serif" font-size="11">
+  <defs>
+    <marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#222"/></marker>
+  </defs>
+  <rect x="8" y="75" width="150" height="72" fill="#fff" stroke="#222" stroke-width="1.4"/>
+  <text x="83" y="95" text-anchor="middle" font-weight="bold">client</text>
+  <text x="83" y="111" text-anchor="middle">any machine</text>
+  <text x="83" y="127" text-anchor="middle">submit / status /</text>
+  <text x="83" y="141" text-anchor="middle">cancel / fetch, then exit</text>
+
+  <rect x="225" y="8" width="262" height="209" fill="#f6f6f6" stroke="#222" stroke-width="1.4"/>
+  <text x="356" y="26" text-anchor="middle" font-weight="bold">server (machine A)</text>
+  <rect x="237" y="36" width="238" height="30" fill="#fff" stroke="#555"/>
+  <text x="356" y="55" text-anchor="middle">accept loop: one thread per connection</text>
+  <rect x="237" y="74" width="238" height="38" fill="#fff" stroke="#555"/>
+  <text x="356" y="91" text-anchor="middle">job table (one mutex)</text>
+  <text x="356" y="105" text-anchor="middle">scheduler: priority with aging</text>
+  <rect x="237" y="120" width="238" height="38" fill="#fff" stroke="#555"/>
+  <text x="356" y="137" text-anchor="middle">jobs.log: append only, fsync</text>
+  <text x="356" y="151" text-anchor="middle">written before every answer</text>
+  <rect x="237" y="166" width="238" height="38" fill="#fff" stroke="#555"/>
+  <text x="356" y="183" text-anchor="middle">out/&lt;id&gt;.out: job output,</text>
+  <text x="356" y="197" text-anchor="middle">synced before the final state</text>
+
+  <rect x="552" y="60" width="140" height="104" fill="#fff" stroke="#222" stroke-width="1.4"/>
+  <text x="622" y="78" text-anchor="middle" font-weight="bold">worker (machine B)</text>
+  <text x="622" y="96" text-anchor="middle">poll loop, 100 ms</text>
+  <text x="622" y="111" text-anchor="middle">fork, setpgid,</text>
+  <text x="622" y="125" text-anchor="middle">exec /bin/sh -c</text>
+  <text x="622" y="140" text-anchor="middle">timeout: kill(-pgid)</text>
+  <text x="622" y="154" text-anchor="middle">K jobs at once</text>
+
+  <line x1="158" y1="111" x2="223" y2="111" stroke="#222" stroke-width="1.4" marker-end="url(#a)"/>
+  <text x="191" y="100" text-anchor="middle" font-size="9">1 request,</text>
+  <text x="191" y="124" text-anchor="middle" font-size="9">1 answer</text>
+  <line x1="489" y1="95" x2="550" y2="95" stroke="#222" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="550" y1="130" x2="489" y2="130" stroke="#222" stroke-width="1.4" marker-end="url(#a)"/>
+  <text x="520" y="86" text-anchor="middle" font-size="9">RUN, CANCEL</text>
+  <text x="520" y="144" text-anchor="middle" font-size="9">HELLO,</text>
+  <text x="520" y="155" text-anchor="middle" font-size="9">REPORT</text>
+</svg>
+<p>Three programs, all over TCP, the server is the only one that listens. A client opens a connection for one request, reads one answer and exits.
+A worker opens one connection when it starts and keeps it for its whole life: it says <code>HELLO &lt;K&gt;</code>, gets <code>RUN</code> and <code>CANCEL</code>, and sends a <code>REPORT</code> when a job ends.
+The server keeps the job table in memory and the journal on disk, so only the journal has to survive a crash. The server and the worker run on two different machines; the worker is started with the real address of the server.</p>
+
+<h2>2. The protocol</h2>
+<p>One message is one line ending in <code>\n</code>, read in a loop up to the <code>\n</code> (one <code>write()</code> is not one <code>read()</code>). Data of any length is sent as a length first and then exactly that many bytes.</p>
+<table>
+<tr><th style="width:27%">Message</th><th style="width:12%">From &rarr; to</th><th>Answer, or meaning</th></tr>
+<tr><td><code>SUBMIT &lt;timeout&gt; &lt;prio&gt; &lt;command&gt;</code></td><td>client &rarr; server</td><td><code>0 &lt;id&gt;</code>. The command is the rest of the line, 1 to 3000 bytes. Priority 0 to 9, 9 is the highest</td></tr>
+<tr><td><code>STATUS &lt;id&gt;</code></td><td>client &rarr; server</td><td><code>0 &lt;id&gt; &lt;state&gt;</code>; state is QUEUED, RUNNING, DONE n, KILLED TIMEOUT, KILLED SIGNAL n or CANCELLED</td></tr>
+<tr><td><code>CANCEL &lt;id&gt;</code></td><td>client &rarr; server</td><td><code>0 &lt;id&gt; CANCELLED</code> or <code>1 &lt;id&gt; ALREADY FINISHED</code></td></tr>
+<tr><td><code>FETCH &lt;id&gt;</code></td><td>client &rarr; server</td><td><code>OK &lt;length&gt;</code> and then exactly <code>&lt;length&gt;</code> bytes; <code>1 &lt;id&gt; NOT FINISHED</code> if the job has not ended</td></tr>
+<tr><td>any id never issued</td><td>server &rarr; client</td><td><code>2 &lt;id&gt; UNKNOWN</code>. A refused request is <code>3 &lt;reason&gt;</code></td></tr>
+<tr><td><code>HELLO &lt;K&gt;</code></td><td>worker &rarr; server</td><td>first line of a worker: it runs at most K jobs at once</td></tr>
+<tr><td><code>RUN &lt;id&gt; &lt;timeout&gt; &lt;command&gt;</code></td><td>server &rarr; worker</td><td>start this job, sent only while the worker has a free slot</td></tr>
+<tr><td><code>CANCEL &lt;id&gt;</code></td><td>server &rarr; worker</td><td>kill the process group of this job</td></tr>
+<tr><td><code>REPORT &lt;id&gt; &lt;length&gt; &lt;outcome&gt;</code></td><td>worker &rarr; server</td><td>followed by <code>&lt;length&gt;</code> bytes, the stdout and stderr of the job; frees the slot</td></tr>
+</table>
+<p>The answer <code>&lt;code&gt; &lt;text&gt;</code> keeps the meaning in the server: the client prints the text and exits with the code (3 goes to stderr, exit 1). The answer to <code>fetch</code> ends after exactly <code>&lt;length&gt;</code> bytes, because the output may have any length and need not end in a newline. The server tells a worker from a client by the first line.</p>
+
+<h2>3. The policy and a trace that proves it</h2>
+<p><b>Policy: priority with aging.</b> The effective priority of a queued job is <code>priority + seconds waited / 10</code>. The highest goes first; on a tie the older job (the smaller id) wins. A ready job goes to the worker with the most free slots. Aging is there so that a job with a low priority is not starved by a stream of jobs with a higher one.</p>
+<p><b>Trace from a real run</b> (<code>bash tests/trace_policy.sh</code>, Ubuntu, one worker with K=1, jobs are <code>sleep 2</code>). Job T14-1 has priority 0 and is submitted first, T14-2 has priority 9, T14-3 priority 5, then one new job of priority 5 every two seconds. These are the <code>DISPATCH</code> lines of the server (the middle of the run is cut):</p>
+<pre>DISPATCH T14-2 prio=9 eff=9.00 waited=0.0s -> worker#1 (1/1)     priority 9 jumps the queue
+DISPATCH T14-3 prio=5 eff=5.22 waited=2.2s -> worker#1 (1/1)
+DISPATCH T14-4 prio=5 eff=5.43 waited=4.3s -> worker#1 (1/1)
+   ... 23 more jobs of priority 5, T14-1 still waits ...
+DISPATCH T14-28 prio=5 eff=5.58 waited=5.8s -> worker#1 (1/1)
+DISPATCH T14-1 prio=0 eff=5.70 waited=57.0s -> worker#1 (1/1)    aging: 0 + 57.0/10 beats the fresh jobs
+DISPATCH T14-29 prio=5 eff=5.80 waited=8.0s -> worker#1 (1/1)</pre>
+<p>T14-1 has the lowest priority and waited for 57 seconds while priority-5 jobs kept arriving. Its effective priority grew to 5.70, which is above that of the fresh priority-5 jobs, so it ran before them. With plain priorities it would run only after the stream ended. Priority 9 went first at once: 9.00 against 0.00 and 5.xx.</p>
+
+<h2>4. Part 2: the journal</h2>
+<p><b>Format.</b> <code>jobs.log</code> is a text file the server only appends to, one line per change, written with <code>journal_append()</code> of the given <code>journal.h</code> (one <code>write()</code>, then <code>fsync()</code>). Two kinds of line: <code>SUBMIT &lt;id&gt; &lt;timeout&gt; &lt;priority&gt; &lt;command&gt;</code> for an accepted job and <code>STATE &lt;id&gt; &lt;state&gt;</code> for every change. The journal of row 13 at the moment of <code>kill -9</code> (A finished, B running, C queued):</p>
+<pre>SUBMIT T14-1 10 0 echo a        STATE T14-1 DONE 0         SUBMIT T14-3 10 0 echo c
+STATE T14-1 RUNNING             SUBMIT T14-2 20 0 sleep 4
+                                STATE T14-2 RUNNING</pre>
+<p><b>Order of actions.</b> Every change goes through one function: first the line is in the journal and on the disk, then <code>apply()</code> changes the table, and only then the client or the worker gets its answer. So an id that a client has seen is never lost. A job's output is written to <code>out/&lt;id&gt;.out</code> and synced before its final <code>STATE</code> line, so a finished job always has its output.</p>
+<p><b>What the server does at restart, in order:</b></p>
+<ol>
+<li>Open <code>jobs.log</code>; no file means a first start with an empty table.</li>
+<li>Give every complete line to <code>apply()</code>, which changes the table and never writes to the journal (otherwise every restart would copy all lines again). A half-written last line has no newline and is never returned.</li>
+<li>Every job still RUNNING becomes QUEUED again, through <code>apply()</code> and without a journal line.</li>
+<li>The waiting clock of every queued job starts again at the same moment (see section 5).</li>
+<li>Create <code>out/</code> if it is missing and open the journal for appending; this cuts off a half-written last line.</li>
+<li>Only now listen. New ids continue after the last <code>SUBMIT</code>, so an id is never issued twice. The worker is started again by hand and gets the queued jobs.</li>
+</ol>
+<p><b>A command that must not run twice:</b> <code>echo paid &gt;&gt; payments.txt</code>, or anything that sends an e-mail or moves money. The journal records that a job started, not how far the command got. If the server dies while it runs, recovery puts it back in the queue and runs it again from the start, and the line is appended a second time. <code>echo hello</code> is harmless to repeat.</p>
+
+<h2>5. One real failure: a restart broke the order of equal jobs</h2>
+<p>Row 13 passed, but the server log after the restart showed the queued jobs started in the wrong order: C (T14-3, submitted later) ran before B (T14-2), although both have priority 0 and on a tie the older job must go first.</p>
+<pre>server: replayed 6 journal lines, 3 jobs
+server: listening on port 5000
+server: worker#1 connected, K=1
+DISPATCH T14-3 prio=0 eff=0.00 waited=0.0s -> worker#1 (1/1)
+server: finished T14-3 DONE 0
+DISPATCH T14-2 prio=0 eff=0.02 waited=0.2s -> worker#1 (1/1)</pre>
+<p><b>Cause.</b> The <code>waited=</code> field said that B had waited 0.2 s <i>longer</i> than C. The waiting clock of a job is set when <code>apply()</code> creates it from a <code>SUBMIT</code> line and again when it becomes QUEUED. During replay C got its clock when its <code>SUBMIT</code> line was read, but B, which was RUNNING, got a new clock later, when the running jobs were put back in the queue after the whole file was read. So C looked older than B, and aging put C first.</p>
+<p><b>Fix.</b> After the running jobs are requeued, <code>replay()</code> now starts the waiting clock of every queued job at the same moment, so the tie goes to the older id again. The same run afterwards:</p>
+<pre>DISPATCH T14-2 prio=0 eff=0.00 waited=0.0s -> worker#1 (1/1)
+DISPATCH T14-3 prio=0 eff=0.40 waited=4.0s -> worker#1 (1/1)</pre>
+<p>Known limit: the time a job waited before the crash is lost, because the journal does not store times.</p>
+
+<h2>6. Who owns what</h2>
+<table>
+<tr><th style="width:36%">Component</th><th>Owner</th><th>Where in the code</th></tr>
+<tr><td>Protocol and client</td><td>Muxiddinov Sardorbek</td><td><code>src/client.c</code>, <code>docs/protocol.md</code></td></tr>
+<tr><td>Scheduler and policy</td><td>Muxiddinov Sardorbek</td><td>scheduler part of <code>src/server.c</code>, <code>tests/trace_policy.sh</code></td></tr>
+<tr><td>Worker and limits</td><td>Ashirov Asan</td><td><code>src/worker.c</code></td></tr>
+<tr><td>Durability and recovery</td><td>Alaverdyan Yuriy</td><td>job table, journal and replay in <code>src/server.c</code></td></tr>
+<tr><td>Operations and report</td><td>Alimov Azizbek (leader)</td><td><code>README.md</code>, <code>Makefile</code>, <code>.gitignore</code>, this report</td></tr>
+<tr><td>Testing and load</td><td>Alimov Azizbek</td><td><code>tests/selfcheck.sh</code> (the 13 rows, <code>make check</code>)</td></tr>
+</table>
+
+</body>
+</html>
