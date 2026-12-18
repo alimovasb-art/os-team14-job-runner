@@ -69,7 +69,7 @@ repository: github.com/alimovasb-art/os-team14-job-runner</div>
   <text x="520" y="144" text-anchor="middle" font-size="9">HELLO,</text>
   <text x="520" y="155" text-anchor="middle" font-size="9">REPORT</text>
 </svg>
-<p>Three programs, all over TCP, the server is the only one that listens. A client opens a connection for one request, reads one answer and exits.
+<p>The three programs talk over TCP, and only the server listens. A client opens a connection for one request, reads one answer and exits.
 A worker opens one connection when it starts and keeps it for its whole life: it says <code>HELLO &lt;K&gt;</code>, gets <code>RUN</code> and <code>CANCEL</code>, and sends a <code>REPORT</code> when a job ends.
 The server keeps the job table in memory and the journal on disk, so only the journal has to survive a crash. The server and the worker run on two different machines; the worker is started with the real address of the server.</p>
 
@@ -87,11 +87,11 @@ The server keeps the job table in memory and the journal on disk, so only the jo
 <tr><td><code>CANCEL &lt;id&gt;</code></td><td>server &rarr; worker</td><td>kill the process group of this job</td></tr>
 <tr><td><code>REPORT &lt;id&gt; &lt;length&gt; &lt;outcome&gt;</code></td><td>worker &rarr; server</td><td>followed by <code>&lt;length&gt;</code> bytes, the stdout and stderr of the job; frees the slot</td></tr>
 </table>
-<p>The answer <code>&lt;code&gt; &lt;text&gt;</code> keeps the meaning in the server: the client prints the text and exits with the code (3 goes to stderr, exit 1). The answer to <code>fetch</code> ends after exactly <code>&lt;length&gt;</code> bytes, because the output may have any length and need not end in a newline. The server tells a worker from a client by the first line.</p>
+<p>The answer <code>&lt;code&gt; &lt;text&gt;</code> is built by the server, which decides what every answer means: the client prints the text and exits with the code (3 goes to stderr, exit 1). The answer to <code>fetch</code> ends after exactly <code>&lt;length&gt;</code> bytes, because the output may have any length and need not end in a newline. The server tells a worker from a client by the first line.</p>
 
 <h2>3. The policy and a trace that proves it</h2>
 <p><b>Policy: priority with aging.</b> The effective priority of a queued job is <code>priority + seconds waited / 10</code>. The highest goes first; on a tie the older job (the smaller id) wins. A ready job goes to the worker with the most free slots. Aging is there so that a job with a low priority is not starved by a stream of jobs with a higher one.</p>
-<p><b>Trace from a real run</b> (<code>bash tests/trace_policy.sh</code>, Ubuntu, one worker with K=1, jobs are <code>sleep 2</code>). Job T14-1 has priority 0 and is submitted first, T14-2 has priority 9, T14-3 priority 5, then one new job of priority 5 every two seconds. These are the <code>DISPATCH</code> lines of the server (the middle of the run is cut):</p>
+<p><b>Trace from a real run</b> (<code>bash tests/trace_policy.sh</code>, Ubuntu, one worker with K=1, jobs are <code>sleep 2</code>). Job T14-1 has priority 0 and is submitted first, T14-2 has priority 9, T14-3 priority 5, then one new job of priority 5 every two seconds. The <code>DISPATCH</code> lines from the server log, with the middle of the run cut:</p>
 <pre>DISPATCH T14-2 prio=9 eff=9.00 waited=0.0s -> worker#1 (1/1)     priority 9 jumps the queue
 DISPATCH T14-3 prio=5 eff=5.22 waited=2.2s -> worker#1 (1/1)
 DISPATCH T14-4 prio=5 eff=5.43 waited=4.3s -> worker#1 (1/1)
@@ -99,7 +99,7 @@ DISPATCH T14-4 prio=5 eff=5.43 waited=4.3s -> worker#1 (1/1)
 DISPATCH T14-28 prio=5 eff=5.58 waited=5.8s -> worker#1 (1/1)
 DISPATCH T14-1 prio=0 eff=5.70 waited=57.0s -> worker#1 (1/1)    aging: 0 + 57.0/10 beats the fresh jobs
 DISPATCH T14-29 prio=5 eff=5.80 waited=8.0s -> worker#1 (1/1)</pre>
-<p>T14-1 has the lowest priority and waited for 57 seconds while priority-5 jobs kept arriving. Its effective priority grew to 5.70, which is above that of the fresh priority-5 jobs, so it ran before them. With plain priorities it would run only after the stream ended. Priority 9 went first at once: 9.00 against 0.00 and 5.xx.</p>
+<p>T14-1 has the lowest priority and waited 57 seconds while priority-5 jobs kept arriving. Aging raised its effective priority to 5.70, above that of the fresh priority-5 jobs, so it ran before them; with plain priorities it would have waited until the stream ended. The priority-9 job went first at once (9.00 against 0.00 and 5.xx).</p>
 
 <h2>4. Part 2: the journal</h2>
 <p><b>Format.</b> <code>jobs.log</code> is a text file the server only appends to, one line per change, written with <code>journal_append()</code> of the given <code>journal.h</code> (one <code>write()</code>, then <code>fsync()</code>). Two kinds of line: <code>SUBMIT &lt;id&gt; &lt;timeout&gt; &lt;priority&gt; &lt;command&gt;</code> for an accepted job and <code>STATE &lt;id&gt; &lt;state&gt;</code> for every change. The journal of row 13 at the moment of <code>kill -9</code> (A finished, B running, C queued):</p>
