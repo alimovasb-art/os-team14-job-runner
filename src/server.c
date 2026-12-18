@@ -438,12 +438,86 @@ static struct worker *worker_list = NULL;   /* mutex held to use it */
 static int workers_ever_connected = 0;
 
 /* ---- Scheduler and policy (owner: Muxiddinov Sardorbek) ----------------
+ * Policy: priority with aging. The effective priority of a QUEUED job is
+ * its priority plus one for every AGING_SECONDS it has waited; the highest
+ * goes first, and on a tie the older job (the smaller number) wins.
  * dispatch_locked() is called with the mutex held after every change that
  * may let a job start: a submit, a worker that connects, a REPORT, a worker
- * that leaves. For every start it calls set_state(job, "RUNNING") first,
- * and only if that succeeded it sets job->worker, counts the slot
- * (worker->busy++) and sends RUN <id> <timeout> <command> to the worker. */
-static void dispatch_locked(void);
+ * that leaves. */
+
+#define AGING_SECONDS 10.0
+
+/* A double, not an int: the fraction of the aging must not be lost. */
+static double eff_prio(const struct job *job, double now)
+{
+    return job->priority + (now - job->queued_since_seconds) / AGING_SECONDS;
+}
+
+/* The QUEUED job with the highest effective priority, or NULL. The table
+ * is in id order, and only a strictly higher value replaces the best:
+ * on a tie the older job stays first, as in FIFO. */
+static struct job *pick_next(double now)
+{
+    struct job *best = NULL;
+    double best_priority = 0;
+    int index;
+
+    for (index = 0; index < job_count; index++) {
+        struct job *job = &job_table[index];
+        double priority;
+
+        if (job->state != STATE_QUEUED)
+            continue;
+        priority = eff_prio(job, now);
+        if (best == NULL || priority > best_priority) {
+            best = job;
+            best_priority = priority;
+        }
+    }
+    return best;
+}
+
+/* The worker with the most free slots (K minus busy), or NULL if all full. */
+static struct worker *pick_worker(void)
+{
+    struct worker *best = NULL;
+    struct worker *worker;
+
+    for (worker = worker_list; worker != NULL; worker = worker->next) {
+        int free_slots = worker->capacity - worker->busy;
+
+        if (free_slots > 0 && (best == NULL || free_slots > best->capacity - best->busy))
+            best = worker;
+    }
+    return best;
+}
+
+/* While there is a free slot and a QUEUED job: pick both, journal RUNNING
+ * first (set_state), and only then count the slot and send RUN. If the
+ * journal cannot be written, the job is not sent. Mutex held. */
+static void dispatch_locked(void)
+{
+    for (;;) {
+        double now = now_seconds();
+        struct worker *worker = pick_worker();
+        struct job *job = worker == NULL ? NULL : pick_next(now);
+        char job_id[JOB_ID_SIZE];
+        double priority;
+
+        if (job == NULL)
+            return;
+        priority = eff_prio(job, now);
+        job_id_of(job, job_id, sizeof job_id);
+        if (set_state(job, "RUNNING") != 0)
+            return;
+        job->worker = worker;
+        worker->busy++;
+        printf("DISPATCH %s prio=%d eff=%.2f waited=%.1fs -> worker#%d (%d/%d)\n",
+               job_id, job->priority, priority, now - job->queued_since_seconds,
+               worker->number, worker->busy, worker->capacity);
+        send_line(worker->socket, "RUN %s %d %s", job_id, job->timeout_seconds, job->command);
+    }
+}
 
 /* ---- Output files ------------------------------------------------------ */
 
