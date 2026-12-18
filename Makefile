@@ -16,7 +16,11 @@ worker: src/worker.c
 client: src/client.c
 	$(CC) $(CFLAGS) -o client src/client.c
 
+# Runs the 13 rows of the task without anyone watching: make check
+check: all
+	bash tests/selfcheck.sh
+
 clean:
 	rm -f server worker client
 
-.PHONY: all clean
+.PHONY: all check clean
